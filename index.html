@@ -1,0 +1,762 @@
+const FALLBACK_MATCHES = [
+  {
+    id: 'm1',
+    league: 'Brasil Série A',
+    country: 'BR',
+    time: '14:00',
+    status: 'ao vivo',
+    home: 'Fortaleza',
+    away: 'Bahia',
+    score: '1 - 0',
+    favorite: true,
+    confidence: 88,
+    goals: 2.6,
+    corners: 10.8,
+    cards: 5.1,
+    odds: '1.92',
+    source: 'demo',
+    momentum: [32, 42, 51, 46, 66, 72, 84],
+  },
+  {
+    id: 'm2',
+    league: 'Premier League',
+    country: 'EN',
+    time: '15:30',
+    status: 'pre-jogo',
+    home: 'Arsenal',
+    away: 'Newcastle',
+    score: '-',
+    favorite: false,
+    confidence: 76,
+    goals: 3.1,
+    corners: 11.7,
+    cards: 3.8,
+    odds: '2.08',
+    source: 'demo',
+    momentum: [20, 28, 44, 50, 56, 62, 69],
+  },
+  {
+    id: 'm3',
+    league: 'LaLiga',
+    country: 'ES',
+    time: '16:00',
+    status: 'pre-jogo',
+    home: 'Sevilla',
+    away: 'Valencia',
+    score: '-',
+    favorite: true,
+    confidence: 71,
+    goals: 2.2,
+    corners: 9.4,
+    cards: 6.2,
+    odds: '1.78',
+    source: 'demo',
+    momentum: [43, 39, 47, 52, 49, 58, 64],
+  },
+  {
+    id: 'm4',
+    league: 'Copa Libertadores',
+    country: 'SA',
+    time: '21:00',
+    status: 'radar',
+    home: 'Palmeiras',
+    away: 'River Plate',
+    score: '-',
+    favorite: false,
+    confidence: 82,
+    goals: 2.8,
+    corners: 12.1,
+    cards: 5.7,
+    odds: '2.20',
+    source: 'demo',
+    momentum: [36, 40, 44, 61, 70, 68, 79],
+  },
+];
+
+const CACHE_KEY = 'betvision:football:realtime:v1';
+const ANALYSIS_CACHE_KEY = 'betvision:football:analysis:v1';
+const CACHE_TTL = 60 * 1000;
+const ANALYSIS_CACHE_TTL = 30 * 60 * 1000;
+export const RADAR_REFRESH_MS = 60 * 1000;
+export const LIVE_ANALYSIS_REFRESH_MS = 45 * 1000;
+const ODDS_SPORTS = [
+  'soccer_brazil_serie_b',
+  'soccer_conmebol_copa_libertadores',
+  'soccer_conmebol_copa_sudamericana',
+];
+const SPORTMONKS_ROUND_ID = 396705;
+const SPORTMONKS_ROUND_QUERY = 'include=fixtures.odds.market;fixtures.odds.bookmaker;fixtures.participants;league.country&filters=markets:1;bookmakers:2';
+const SPORTMONKS_REFEREE_ID = 15273;
+const SPORTMONKS_REFEREE_QUERY = 'include=country;statistics.details.type;statistics.season.league;latest.fixture.statistics;latest.fixture.participants;latest.fixture.league;latest.fixture.scores&filters=refereeStatisticSeasons:23614';
+const MAIN_COUNTRIES = ['Brazil', 'World', 'Argentina', 'England', 'Spain', 'Germany', 'Italy', 'France', 'Portugal', 'USA'];
+const MAIN_LEAGUES = /Libertadores|Sudamericana|Serie A|Serie B|Premier|La Liga|Bundesliga|Serie A|Ligue 1|MLS|World Cup|Friendlies/i;
+
+export async function loadEconomyFootballRadar() {
+  const cached = readCache();
+
+  if (cached) {
+    refreshCache();
+    return { ...cached, stale: true };
+  }
+
+  return refreshCache();
+}
+
+export async function loadFixtureAnalysis(match, options = {}) {
+  if (!match?.id || match.source !== 'api') {
+    return buildEstimatedAnalysis(match);
+  }
+
+  const cached = options.force ? null : readAnalysisCache(match.id);
+  if (cached) {
+    return cached;
+  }
+
+  try {
+    const [prediction, statistics, refereeReference] = await Promise.all([
+      getPrediction(match.id),
+      getFixtureStatistics(match.id),
+      getSportmonksRefereeReference(),
+    ]);
+    const analysis = buildRealAnalysis(match, prediction, statistics, refereeReference);
+    writeAnalysisCache(match.id, analysis);
+    return analysis;
+  } catch (error) {
+    console.warn('BetVision fixture analysis fallback:', error);
+    return buildEstimatedAnalysis(match);
+  }
+}
+
+async function refreshCache() {
+  try {
+    const today = new Date().toISOString().slice(0, 10);
+    const [liveFixtures, fixtures, odds, sportmonksRound] = await Promise.all([
+      getLiveFixtures(),
+      getFixtures(today),
+      getOdds(),
+      getSportmonksRound(),
+    ]);
+    const matches = applySportmonksRound(
+      mergeFixturesAndOdds(mergeLiveAndScheduledFixtures(liveFixtures, fixtures), odds),
+      sportmonksRound,
+    );
+    const payload = {
+      matches: matches.length ? matches : getFallbackMatches(),
+      quota: {
+        apiSports: 'econômico: 1 chamada /fixtures por atualização',
+        odds: 'econômico: 1 chamada /odds por liga monitorada',
+      },
+      loadedAt: new Date().toISOString(),
+      mode: matches.length ? 'api' : 'demo',
+    };
+    payload.quota.sportmonks = sportmonksRound ? `round ${SPORTMONKS_ROUND_ID} ativo` : 'SportMonks sem token/dados';
+    payload.mode = matches.length ? (sportmonksRound ? 'api+sportmonks' : 'api') : 'demo';
+
+    localStorage.setItem(CACHE_KEY, JSON.stringify({ ...payload, expiresAt: Date.now() + CACHE_TTL }));
+    return payload;
+  } catch (error) {
+    console.warn('BetVision API fallback:', error);
+    return {
+      matches: getFallbackMatches(),
+      quota: {
+        apiSports: 'modo demonstração',
+        odds: 'modo demonstração',
+      },
+      loadedAt: new Date().toISOString(),
+      mode: 'demo',
+      error: 'Não foi possível carregar as APIs agora.',
+    };
+  }
+}
+
+async function getFixtures(date) {
+  const response = await fetch(`/api/football/fixtures?date=${date}&timezone=America/Fortaleza`);
+  if (!response.ok) {
+    throw new Error(`API-SPORTS fixtures ${response.status}`);
+  }
+  const payload = await response.json();
+  return Array.isArray(payload.response) ? payload.response : [];
+}
+
+async function getLiveFixtures() {
+  const response = await fetch('/api/football/fixtures?live=all&timezone=America/Fortaleza');
+  if (!response.ok) {
+    return [];
+  }
+  const payload = await response.json();
+  return Array.isArray(payload.response) ? payload.response : [];
+}
+
+function mergeLiveAndScheduledFixtures(liveFixtures, scheduledFixtures) {
+  const liveIds = new Set(liveFixtures.map((item) => String(item.fixture?.id)));
+  return [
+    ...liveFixtures,
+    ...scheduledFixtures.filter((item) => !liveIds.has(String(item.fixture?.id))),
+  ];
+}
+
+async function getOdds() {
+  const requests = ODDS_SPORTS.map(async (sport) => {
+    const url = `/api/odds/v4/sports/${sport}/odds/?regions=eu&markets=h2h&oddsFormat=decimal`;
+    const response = await fetch(url);
+    if (!response.ok) {
+      return [];
+    }
+    const payload = await response.json();
+    return Array.isArray(payload) ? payload : [];
+  });
+
+  const results = await Promise.all(requests);
+  return results.flat();
+}
+
+async function getSportmonksRound() {
+  try {
+    const response = await fetch(`/api/sportmonks/v3/football/rounds/${SPORTMONKS_ROUND_ID}?${SPORTMONKS_ROUND_QUERY}`);
+    if (!response.ok) {
+      return null;
+    }
+    const payload = await response.json();
+    return payload?.data ?? null;
+  } catch (error) {
+    console.warn('SportMonks round fallback:', error);
+    return null;
+  }
+}
+
+async function getSportmonksRefereeReference() {
+  try {
+    const response = await fetch(`/api/sportmonks/v3/football/referees/${SPORTMONKS_REFEREE_ID}?${SPORTMONKS_REFEREE_QUERY}`);
+    if (!response.ok) {
+      return null;
+    }
+    const payload = await response.json();
+    return payload?.data ?? null;
+  } catch (error) {
+    console.warn('SportMonks referee fallback:', error);
+    return null;
+  }
+}
+
+async function getPrediction(fixtureId) {
+  const response = await fetch(`/api/football/predictions?fixture=${fixtureId}`);
+  if (!response.ok) {
+    return null;
+  }
+  const payload = await response.json();
+  return Array.isArray(payload.response) ? payload.response[0] : null;
+}
+
+async function getFixtureStatistics(fixtureId) {
+  const response = await fetch(`/api/football/fixtures/statistics?fixture=${fixtureId}`);
+  if (!response.ok) {
+    return [];
+  }
+  const payload = await response.json();
+  return Array.isArray(payload.response) ? payload.response : [];
+}
+
+function mergeFixturesAndOdds(fixtures, odds) {
+  return fixtures
+    .filter(isPlayableFixture)
+    .sort((a, b) => fixtureRank(a) - fixtureRank(b))
+    .slice(0, 36)
+    .map((item, index) => {
+    const home = item.teams?.home?.name ?? 'Mandante';
+    const away = item.teams?.away?.name ?? 'Visitante';
+    const odd = findMatchOdd(home, away, odds);
+    const score = item.goals?.home == null || item.goals?.away == null ? '-' : `${item.goals.home} - ${item.goals.away}`;
+    const goals = estimateGoals(item);
+    const corners = estimateCorners(item, index);
+    const cards = estimateCards(item, index);
+
+    return {
+      id: String(item.fixture?.id ?? `api-${index}`),
+      leagueId: String(item.league?.id ?? normalizeName(item.league?.name ?? 'liga')),
+      league: item.league?.name ?? 'Liga',
+      leagueRound: item.league?.round ?? '',
+      leagueLogo: item.league?.logo ?? '',
+      countryName: item.league?.country ?? 'Global',
+      country: item.league?.country?.slice(0, 2).toUpperCase() ?? 'GL',
+      time: formatTime(item.fixture?.date),
+      status: normalizeStatus(item.fixture?.status?.short),
+      elapsed: item.fixture?.status?.elapsed ?? null,
+      statusShort: item.fixture?.status?.short ?? '',
+      statusLong: translateStatus(item.fixture?.status?.long ?? ''),
+      home,
+      away,
+      score,
+      favorite: index % 3 === 0,
+      confidence: getConfidence(goals, corners, cards, odd),
+      goals,
+      corners,
+      cards,
+      odds: odd ? odd.toFixed(2) : '-',
+      source: 'api',
+      priority: isMainEvent(item) ? 'principal' : 'radar',
+      momentum: buildMomentum(goals, corners, cards, index),
+      ...buildAnalytics(home, away, goals, corners, cards, getConfidence(goals, corners, cards, odd), odd, index),
+    };
+    });
+}
+
+function getFallbackMatches() {
+  return FALLBACK_MATCHES.map((match, index) => ({
+    ...match,
+    leagueId: normalizeName(match.league),
+    leagueRound: '',
+    leagueLogo: '',
+    countryName: match.country,
+    priority: 'principal',
+    ...buildAnalytics(match.home, match.away, match.goals, match.corners, match.cards, match.confidence, Number(match.odds), index),
+  }));
+}
+
+function applySportmonksRound(matches, round) {
+  const sportmonksFixtures = extractSportmonksFixtures(round);
+  if (!sportmonksFixtures.length) {
+    return matches;
+  }
+
+  return matches.map((match) => {
+    const sportmonksMatch = sportmonksFixtures.find((fixture) => {
+      const sportmonksTeams = fixture.teamNames.map(normalizeName);
+      return sportmonksTeams.includes(normalizeName(match.home)) && sportmonksTeams.includes(normalizeName(match.away));
+    });
+
+    if (!sportmonksMatch) {
+      return match;
+    }
+
+    const bestOdd = sportmonksMatch.odds.find((odd) => odd.value);
+    return {
+      ...match,
+      odds: bestOdd?.value ? String(bestOdd.value) : match.odds,
+      oddsProvider: bestOdd?.bookmaker ?? 'SportMonks',
+      oddsMarket: bestOdd?.market ?? 'Mercado principal',
+      sportmonksFixtureId: sportmonksMatch.id,
+      dataSources: [...new Set([...(match.dataSources ?? ['API-SPORTS']), 'SportMonks'])],
+    };
+  });
+}
+
+function extractSportmonksFixtures(round) {
+  const fixtures = Array.isArray(round?.fixtures) ? round.fixtures : [];
+  return fixtures.map((fixture) => {
+    const participants = Array.isArray(fixture.participants) ? fixture.participants : [];
+    const odds = Array.isArray(fixture.odds) ? fixture.odds : [];
+
+    return {
+      id: fixture.id,
+      teamNames: participants.map((participant) => participant.name).filter(Boolean),
+      odds: odds.map((odd) => ({
+        value: odd.value ?? odd.decimal ?? odd.price,
+        market: odd.market?.name ?? odd.market_description ?? odd.label,
+        bookmaker: odd.bookmaker?.name,
+      })),
+    };
+  });
+}
+
+function buildRealAnalysis(match, prediction, statistics, refereeReference) {
+  const predictionData = prediction?.predictions;
+  const percent = predictionData?.percent ?? {};
+  const homeWin = parsePercent(percent.home);
+  const draw = parsePercent(percent.draw);
+  const awayWin = parsePercent(percent.away);
+  const probabilitySource = homeWin || draw || awayWin ? 'API-SPORTS Predictions' : 'Estimativa BetVision';
+  const teamsFromPrediction = buildTeamStatsFromPrediction(match, prediction);
+  const teamsFromStats = buildTeamStatsFromFixtureStats(match, statistics);
+
+  return {
+    source: probabilitySource,
+    advice: predictionData?.advice ?? 'Análise gerada a partir dos dados disponíveis da partida.',
+    probabilities: {
+      homeWin: homeWin || match.probabilities?.homeWin || 0,
+      draw: draw || match.probabilities?.draw || 0,
+      awayWin: awayWin || match.probabilities?.awayWin || 0,
+      over15: parseGoalsPrediction(predictionData?.goals?.over, match.probabilities?.over15),
+      over25: parseGoalsPrediction(predictionData?.goals?.over, match.probabilities?.over25),
+      bothScore: match.probabilities?.bothScore ?? 0,
+    },
+    teamStats: mergeTeamStats(teamsFromPrediction, teamsFromStats, match.teamStats),
+    refereeReference: buildRefereeReference(refereeReference),
+    loadedAt: new Date().toISOString(),
+  };
+}
+
+function buildEstimatedAnalysis(match) {
+  return {
+    source: 'Estimativa BetVision',
+    advice: 'Sem previsão individual da API para esta partida; usando modelo estimado com os dados disponíveis.',
+    probabilities: match?.probabilities ?? {},
+    teamStats: match?.teamStats ?? {},
+    refereeReference: null,
+    loadedAt: new Date().toISOString(),
+  };
+}
+
+function buildRefereeReference(referee) {
+  if (!referee) {
+    return null;
+  }
+
+  const latestFixture = Array.isArray(referee.latest) ? referee.latest[0]?.fixture : referee.latest?.fixture;
+  const latestParticipants = Array.isArray(latestFixture?.participants)
+    ? latestFixture.participants.map((participant) => participant.name).filter(Boolean).join(' x ')
+    : '';
+  const statistics = Array.isArray(referee.statistics) ? referee.statistics : [];
+  const detailStats = statistics.flatMap((stat) => Array.isArray(stat.details) ? stat.details : []);
+
+  return {
+    name: referee.name ?? 'Árbitro SportMonks',
+    country: referee.country?.name ?? 'País não informado',
+    latestLeague: latestFixture?.league?.name ?? statistics[0]?.season?.league?.name ?? 'Liga não informada',
+    latestFixture: latestParticipants || 'Último jogo não informado',
+    latestScore: formatSportmonksScore(latestFixture?.scores),
+    cards: sumSportmonksStat(detailStats, /card|yellow|red/i),
+    fouls: sumSportmonksStat(detailStats, /foul/i),
+    source: `SportMonks referee ${SPORTMONKS_REFEREE_ID}`,
+  };
+}
+
+function formatSportmonksScore(scores = []) {
+  if (!Array.isArray(scores) || !scores.length) {
+    return '-';
+  }
+  const current = scores.find((score) => score.description === 'CURRENT') ?? scores[scores.length - 1];
+  const home = current?.score?.goals ?? current?.score?.participant ?? null;
+  const awayScore = scores.find((score) => score.id !== current?.id)?.score?.goals;
+  if (home == null || awayScore == null) {
+    return '-';
+  }
+  return `${home} - ${awayScore}`;
+}
+
+function sumSportmonksStat(details, pattern) {
+  return details
+    .filter((detail) => pattern.test(detail.type?.name ?? detail.type?.code ?? ''))
+    .reduce((sum, detail) => sum + Number(detail.value?.total ?? detail.value ?? 0), 0);
+}
+
+function buildTeamStatsFromPrediction(match, prediction) {
+  const comparison = prediction?.comparison ?? {};
+  return {
+    home: {
+      name: match.home,
+      attack: parsePercent(comparison.att?.home),
+      defense: parsePercent(comparison.def?.home),
+      form: parsePercent(comparison.form?.home),
+    },
+    away: {
+      name: match.away,
+      attack: parsePercent(comparison.att?.away),
+      defense: parsePercent(comparison.def?.away),
+      form: parsePercent(comparison.form?.away),
+    },
+  };
+}
+
+function buildTeamStatsFromFixtureStats(match, statistics) {
+  const home = statistics.find((team) => normalizeName(team.team?.name) === normalizeName(match.home));
+  const away = statistics.find((team) => normalizeName(team.team?.name) === normalizeName(match.away));
+  const homeNumbers = readStats(home?.statistics);
+  const awayNumbers = readStats(away?.statistics);
+
+  if (!homeNumbers && !awayNumbers) {
+    return null;
+  }
+
+  return {
+    home: {
+      name: match.home,
+      attack: scoreAttack(homeNumbers),
+      defense: scoreDefense(homeNumbers),
+      form: scorePressure(homeNumbers),
+    },
+    away: {
+      name: match.away,
+      attack: scoreAttack(awayNumbers),
+      defense: scoreDefense(awayNumbers),
+      form: scorePressure(awayNumbers),
+    },
+  };
+}
+
+function mergeTeamStats(predictionStats, fixtureStats, estimatedStats) {
+  return {
+    home: mergeTeamSide(predictionStats?.home, fixtureStats?.home, estimatedStats?.home),
+    away: mergeTeamSide(predictionStats?.away, fixtureStats?.away, estimatedStats?.away),
+  };
+}
+
+function mergeTeamSide(prediction, fixture, estimated) {
+  return {
+    name: prediction?.name ?? fixture?.name ?? estimated?.name,
+    attack: prediction?.attack || fixture?.attack || estimated?.attack || 0,
+    defense: prediction?.defense || fixture?.defense || estimated?.defense || 0,
+    form: prediction?.form || fixture?.form || estimated?.form || 0,
+  };
+}
+
+function readStats(stats = []) {
+  if (!Array.isArray(stats)) {
+    return null;
+  }
+
+  const get = (type) => {
+    const value = stats.find((item) => item.type === type)?.value;
+    if (typeof value === 'string' && value.endsWith('%')) {
+      return parsePercent(value);
+    }
+    return Number(value ?? 0);
+  };
+
+  return {
+    shotsOnGoal: get('Shots on Goal'),
+    totalShots: get('Total Shots'),
+    possession: get('Ball Possession'),
+    corners: get('Corner Kicks'),
+    fouls: get('Fouls'),
+    yellowCards: get('Yellow Cards'),
+  };
+}
+
+function scoreAttack(stats) {
+  if (!stats) {
+    return 0;
+  }
+  return Math.round(clamp(35 + stats.shotsOnGoal * 8 + stats.totalShots * 2 + stats.corners * 2 + stats.possession * 0.18, 30, 96));
+}
+
+function scoreDefense(stats) {
+  if (!stats) {
+    return 0;
+  }
+  return Math.round(clamp(78 - stats.fouls * 1.5 - stats.yellowCards * 5 + stats.possession * 0.1, 25, 92));
+}
+
+function scorePressure(stats) {
+  if (!stats) {
+    return 0;
+  }
+  return Math.round(clamp(35 + stats.possession * 0.35 + stats.corners * 4 + stats.shotsOnGoal * 5, 25, 94));
+}
+
+function parseGoalsPrediction(value, fallback = 0) {
+  if (typeof value === 'string') {
+    const number = Number(value.replace(/[^0-9.]/g, ''));
+    if (Number.isFinite(number)) {
+      return Math.round(clamp(number * 10, 35, 90));
+    }
+  }
+  return fallback;
+}
+
+function parsePercent(value) {
+  if (typeof value === 'number') {
+    return Math.round(value);
+  }
+  if (typeof value !== 'string') {
+    return 0;
+  }
+  const number = Number(value.replace('%', '').trim());
+  return Number.isFinite(number) ? Math.round(number) : 0;
+}
+
+function isPlayableFixture(item) {
+  return !['PST', 'CANC', 'ABD', 'AWD', 'WO'].includes(item.fixture?.status?.short);
+}
+
+function fixtureRank(item) {
+  const status = item.fixture?.status?.short;
+  const country = item.league?.country ?? '';
+  const league = item.league?.name ?? '';
+  const liveBoost = ['1H', '2H', 'HT', 'ET', 'BT', 'P'].includes(status) ? -500 : 0;
+  const upcomingBoost = ['NS', 'TBD'].includes(status) ? -250 : 0;
+  const countryBoost = MAIN_COUNTRIES.includes(country) ? -100 : 0;
+  const leagueBoost = MAIN_LEAGUES.test(league) ? -90 : 0;
+  const timestamp = Number(item.fixture?.timestamp ?? 0);
+  return liveBoost + upcomingBoost + countryBoost + leagueBoost + timestamp / 100000000;
+}
+
+function isMainEvent(item) {
+  const country = item.league?.country ?? '';
+  const league = item.league?.name ?? '';
+  const status = item.fixture?.status?.short;
+  return MAIN_COUNTRIES.includes(country) || MAIN_LEAGUES.test(league) || ['1H', '2H', 'HT'].includes(status);
+}
+
+function findMatchOdd(home, away, odds) {
+  const normalizedHome = normalizeName(home);
+  const normalizedAway = normalizeName(away);
+  const match = odds.find((event) => {
+    const eventHome = normalizeName(event.home_team);
+    const eventAway = normalizeName(event.away_team);
+    return eventHome.includes(normalizedHome) || normalizedHome.includes(eventHome) ||
+      eventAway.includes(normalizedAway) || normalizedAway.includes(eventAway);
+  });
+
+  const h2h = match?.bookmakers?.[0]?.markets?.find((market) => market.key === 'h2h');
+  const prices = h2h?.outcomes?.map((outcome) => Number(outcome.price)).filter(Boolean) ?? [];
+  return prices.length ? Math.min(...prices) : null;
+}
+
+function estimateGoals(item) {
+  const home = Number(item.goals?.home ?? 0);
+  const away = Number(item.goals?.away ?? 0);
+  const elapsed = Number(item.fixture?.status?.elapsed ?? 0);
+  return clamp(roundOne(2.05 + home + away + elapsed / 90), 1.6, 4.8);
+}
+
+function estimateCorners(item, index) {
+  const elapsed = Number(item.fixture?.status?.elapsed ?? 0);
+  return clamp(roundOne(8.2 + ((index % 5) * 0.7) + elapsed / 35), 7.8, 13.8);
+}
+
+function estimateCards(item, index) {
+  const elapsed = Number(item.fixture?.status?.elapsed ?? 0);
+  return clamp(roundOne(3.4 + ((index % 4) * 0.45) + elapsed / 55), 2.7, 7.4);
+}
+
+function getConfidence(goals, corners, cards, odd) {
+  const oddBoost = odd ? Math.max(0, 12 - odd * 3) : 2;
+  return Math.round(clamp(46 + goals * 7 + corners * 1.5 + cards * 2 + oddBoost, 55, 93));
+}
+
+function buildAnalytics(home, away, goals, corners, cards, confidence, odd, index) {
+  const homePower = clamp(44 + goals * 6 + corners * 1.1 + (index % 4) * 4, 35, 82);
+  const awayPower = clamp(41 + goals * 5 + cards * 1.6 + ((index + 2) % 4) * 3, 32, 78);
+  const drawPower = 34 + (odd ? Math.max(0, odd - 1.7) * 4 : 0);
+  const total = homePower + awayPower + drawPower;
+  const homeWin = Math.round(clamp((homePower / total) * 100 + confidence * 0.06, 22, 58));
+  const awayWinRaw = Math.round(clamp((awayPower / total) * 100 + (odd ? Math.max(0, 5 - odd) : 2), 18, 52));
+  const awayWin = Math.min(awayWinRaw, 88 - homeWin);
+  const draw = 100 - homeWin - awayWin;
+  const over15 = Math.round(clamp(52 + goals * 12 + confidence * 0.12, 45, 91));
+  const over25 = Math.round(clamp(28 + goals * 11 + corners * 0.8, 22, 78));
+  const bothScore = Math.round(clamp(35 + goals * 8 + cards * 1.3, 28, 74));
+
+  return {
+    probabilities: {
+      homeWin,
+      draw,
+      awayWin,
+      over15,
+      over25,
+      bothScore,
+    },
+    teamStats: {
+      home: {
+        name: home,
+        attack: Math.round(homePower),
+        defense: Math.round(clamp(78 - cards * 3 + (index % 3) * 4, 42, 84)),
+        form: Math.round(clamp(confidence + 3, 45, 94)),
+      },
+      away: {
+        name: away,
+        attack: Math.round(awayPower),
+        defense: Math.round(clamp(74 - cards * 2.4 + ((index + 1) % 3) * 5, 40, 82)),
+        form: Math.round(clamp(confidence - 4, 40, 90)),
+      },
+    },
+  };
+}
+
+function buildMomentum(goals, corners, cards, index) {
+  const base = 22 + goals * 7 + corners + cards * 2 + index;
+  return Array.from({ length: 7 }, (_, step) => Math.round(clamp(base + step * 6 + Math.sin(step + index) * 8, 18, 88)));
+}
+
+function normalizeStatus(short) {
+  if (['1H', '2H', 'HT', 'ET', 'BT', 'P'].includes(short)) {
+    return 'ao vivo';
+  }
+  if (['NS', 'TBD'].includes(short)) {
+    return 'pre-jogo';
+  }
+  if (['FT', 'AET', 'PEN'].includes(short)) {
+    return 'finalizado';
+  }
+  return 'radar';
+}
+
+function translateStatus(status) {
+  const statuses = {
+    'Not Started': 'Não iniciado',
+    'First Half': '1º tempo',
+    Halftime: 'Intervalo',
+    'Second Half': '2º tempo',
+    'Match Finished': 'Finalizado',
+    'Match Postponed': 'Adiado',
+    'Match Cancelled': 'Cancelado',
+    'Match Suspended': 'Suspenso',
+    'Match Interrupted': 'Interrompido',
+  };
+  return statuses[status] ?? status;
+}
+
+function formatTime(date) {
+  if (!date) {
+    return '--:--';
+  }
+  return new Intl.DateTimeFormat('pt-BR', {
+    hour: '2-digit',
+    minute: '2-digit',
+    timeZone: 'America/Fortaleza',
+  }).format(new Date(date));
+}
+
+function readCache() {
+  try {
+    const cached = JSON.parse(localStorage.getItem(CACHE_KEY) ?? 'null');
+    if (cached && cached.expiresAt > Date.now()) {
+      return cached;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function readAnalysisCache(fixtureId) {
+  try {
+    const cache = JSON.parse(localStorage.getItem(ANALYSIS_CACHE_KEY) ?? '{}');
+    const cached = cache[fixtureId];
+    if (cached && cached.expiresAt > Date.now()) {
+      return cached.analysis;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function writeAnalysisCache(fixtureId, analysis) {
+  try {
+    const cache = JSON.parse(localStorage.getItem(ANALYSIS_CACHE_KEY) ?? '{}');
+    cache[fixtureId] = {
+      analysis,
+      expiresAt: Date.now() + ANALYSIS_CACHE_TTL,
+    };
+    localStorage.setItem(ANALYSIS_CACHE_KEY, JSON.stringify(cache));
+  } catch {
+    // Cache local indisponivel; a analise ainda pode ser exibida.
+  }
+}
+
+function normalizeName(value = '') {
+  return value
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]/g, '');
+}
+
+function roundOne(value) {
+  return Math.round(value * 10) / 10;
+}
+
+function clamp(value, min, max) {
+  return Math.min(max, Math.max(min, value));
+}
